@@ -145,9 +145,127 @@ inspect_container() {
     printf '%s\t%s\n' "$source" "$tag"
 }
 
+remote_image_fingerprint() {
+    local source="$1"
+    incus image info "$source" 2>/dev/null | awk '/^Fingerprint:/ {print $2; exit}'
+}
+
+find_stale_images() {
+    local source="$1"
+    local remote_fp="$2"
+
+    python3 - "$source" "$remote_fp" <<'PY'
+import json
+import subprocess
+import sys
+import urllib.parse
+
+source = sys.argv[1]
+remote_fp = sys.argv[2]
+
+def run_json(cmd):
+    return json.loads(subprocess.check_output(cmd, text=True))
+
+def normalize_host(addr):
+    if not addr or addr == "unix://":
+        return None
+    parsed = urllib.parse.urlparse(addr)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return None
+    if parsed.port:
+        host = f"{host}:{parsed.port}"
+    if host == "registry-1.docker.io":
+        host = "docker.io"
+    return host
+
+def normalize_aliases(host, ref):
+    last_slash = ref.rfind("/")
+    last_colon = ref.rfind(":")
+    if last_colon > last_slash:
+        repo, tag = ref[:last_colon], ref[last_colon + 1:]
+    else:
+        repo, tag = ref, "latest"
+    repos = {repo}
+    if host == "docker.io":
+        if "/" not in repo:
+            repos.add(f"library/{repo}")
+        elif repo.startswith("library/"):
+            repos.add(repo.removeprefix("library/"))
+    aliases = set()
+    for r in repos:
+        aliases.add(f"{r}:{tag}")
+        if tag == "latest":
+            aliases.add(r)
+    return aliases
+
+if ":" not in source:
+    sys.exit(0)
+
+remote_name, ref = source.split(":", 1)
+remotes = run_json(["incus", "remote", "list", "--format", "json"])
+target_host = None
+if remote_name in remotes:
+    r = remotes[remote_name]
+    addrs = r.get("Addrs") or ([r.get("Addr")] if r.get("Addr") else [])
+    for a in addrs:
+        target_host = normalize_host(a)
+        if target_host:
+            break
+else:
+    target_host = remote_name.lower()
+    if target_host == "registry-1.docker.io":
+        target_host = "docker.io"
+
+if not target_host:
+    sys.exit(0)
+
+want_aliases = normalize_aliases(target_host, ref)
+
+for img in run_json(["incus", "image", "list", "--format", "json"]):
+    fp = img.get("fingerprint", "")
+    if not fp or fp == remote_fp:
+        continue
+    us = img.get("update_source") or {}
+    if us.get("protocol") != "oci":
+        continue
+    img_host = normalize_host(us.get("server", ""))
+    img_alias = (us.get("alias") or "").strip()
+    if img_host == target_host and img_alias in want_aliases:
+        can_delete = bool(img.get("cached")) and not img.get("aliases")
+        print(f"{fp}\t{'delete' if can_delete else 'keep'}")
+PY
+}
+
+refresh_stale_images() {
+    local container="$1"
+    local source="$2"
+    local remote_fp="$3"
+    local lines fp policy
+
+    lines=$(find_stale_images "$source" "$remote_fp" 2>/dev/null) || {
+        warn "$container: failed to inspect local image cache for $source"
+        return 0
+    }
+    [ -z "$lines" ] && return 0
+
+    while IFS=$'\t' read -r fp policy; do
+        [ -n "$fp" ] || continue
+        info "$container: refreshing stale cached image ${fp:0:12} for $source (remote ${remote_fp:0:12})"
+        if ! incus image refresh "$fp" >/dev/null 2>&1; then
+            warn "$container: incus image refresh ${fp:0:12} failed"
+        fi
+        # Incus 7.8 rebuild can still pick a stale unaliased cached image; remove it if still present.
+        if [ "$policy" = "delete" ] && incus image info "$fp" >/dev/null 2>&1; then
+            info "$container: removing stale unaliased cache entry ${fp:0:12} so rebuild pulls ${remote_fp:0:12}"
+            incus image delete "$fp" || warn "$container: failed to delete stale cached image ${fp:0:12}"
+        fi
+    done <<< "$lines"
+}
+
 rebuild_container() {
     local container="$1"
-    local source tag
+    local source tag remote_fp new_base_fp
 
     if [ -n "$FROM_SOURCE" ]; then
         source="$FROM_SOURCE"
@@ -162,8 +280,22 @@ rebuild_container() {
         fi
     fi
 
+    remote_fp=$(remote_image_fingerprint "$source") || remote_fp=''
+    if [ -n "$remote_fp" ]; then
+        refresh_stale_images "$container" "$source" "$remote_fp"
+    else
+        warn "$container: could not resolve remote fingerprint for $source; proceeding without cache check"
+    fi
+
     info "$container: rebuilding from $source"
     incus rebuild "$source" "$container" --force || return 1
+
+    new_base_fp=$(incus config get "$container" volatile.base_image 2>/dev/null) || new_base_fp=''
+    if [ -n "$remote_fp" ] && [ -n "$new_base_fp" ] && [ "$new_base_fp" != "$remote_fp" ]; then
+        warn "$container: rebuilt image fingerprint mismatch (got ${new_base_fp:0:12}, expected ${remote_fp:0:12})"
+        return 1
+    fi
+
     info "$container: done"
 
     # Persist source if it changed or was not previously recorded
